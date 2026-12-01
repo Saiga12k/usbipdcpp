@@ -14,6 +14,10 @@
 
 using namespace usbipdcpp;
 
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+#include "Km6VideoQueue.inc"
+#endif
+
 namespace {
 // 回调中取设备 busid 用于日志：libusb 契约保证回调执行期间 trx->dev_handle
 // 必然有效（提交时 handle 持引用计数，直到 libusb_close 才释放，而 close
@@ -74,8 +78,8 @@ void LibusbDeviceHandler::log_iso_state(const char* event, const libusb_transfer
             event, handle_device.busid, iso_diagnostics.session,
             transfer ? transfer->endpoint : 0, sequence, libusb_error, submit_errno,
             transfer ? transfer->length : 0, transfer ? transfer->num_iso_packets : 0,
-            pending_count_.load(std::memory_order_relaxed), tracked_iso, iso_diagnostics.submitted,
-            iso_diagnostics.failed, iso_diagnostics.callbacks.load(std::memory_order_relaxed),
+            pending_count_.load(std::memory_order_relaxed), tracked_iso, iso_diagnostics.submitted.load(std::memory_order_relaxed),
+            iso_diagnostics.failed.load(std::memory_order_relaxed), iso_diagnostics.callbacks.load(std::memory_order_relaxed),
             iso_diagnostics.cancel_requested, iso_diagnostics.cancel_accepted,
             iso_diagnostics.cancelled.load(std::memory_order_relaxed)));
     } catch (...) {
@@ -131,7 +135,8 @@ void usbipdcpp::LibusbDeviceHandler::on_new_connection(TransferResponder &curren
     client_disconnection = false;
     if (device_handler_config.report_iso_diagnostic) {
         ++iso_diagnostics.session;
-        iso_diagnostics.submitted = iso_diagnostics.failed = 0;
+        iso_diagnostics.submitted = 0;
+        iso_diagnostics.failed = 0;
         iso_diagnostics.cancel_requested = iso_diagnostics.cancel_accepted = 0;
         iso_diagnostics.callbacks.store(0, std::memory_order_relaxed);
         iso_diagnostics.cancelled.store(0, std::memory_order_relaxed);
@@ -139,10 +144,16 @@ void usbipdcpp::LibusbDeviceHandler::on_new_connection(TransferResponder &curren
         iso_diagnostics.next_failure_log = {};
         log_iso_state("session_open");
     }
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+    start_video_queue();
+#endif
 }
 
 void usbipdcpp::LibusbDeviceHandler::on_disconnection(error_code &ec) {
     client_disconnection = true;
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+    stop_video_queue();
+#endif
     log_iso_state("session_draining");
     // 不检查 device_removed，因为 libusb 会在设备拔出时正确触发回调（LIBUSB_TRANSFER_NO_DEVICE）
 
@@ -185,6 +196,12 @@ void usbipdcpp::LibusbDeviceHandler::on_disconnection(error_code &ec) {
     }
 
     log_iso_state("session_closed");
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+    if (video_.target) {
+        std::lock_guard lock(transfers_mutex_);
+        log_video_locked("closed");
+    }
+#endif
     AbstDeviceHandler::on_disconnection(ec);
 }
 
@@ -426,6 +443,13 @@ void usbipdcpp::LibusbDeviceHandler::receive_urb(UsbIpCommand::UsbIpCmdSubmit cm
             return;
         }
 
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+        if (video_.target && trx->type == LIBUSB_TRANSFER_TYPE_ISOCHRONOUS &&
+            trx->endpoint == 0x81 && trx->num_iso_packets == 128 && trx->length == 24576) {
+            accept_video(callback_args, trx, cmd);
+            return;
+        }
+#endif
         const bool diagnose_iso = device_handler_config.report_iso_diagnostic &&
                                   trx->type == LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
         const auto take_errno = diagnose_iso ? device_handler_config.take_iso_submit_errno : nullptr;
@@ -496,10 +520,26 @@ void usbipdcpp::LibusbDeviceHandler::handle_unlink_seqnum(std::uint32_t unlink_s
         //    只读）并调用 libusb_cancel_transfer（libusb 承诺线程安全），不触碰
         //    unlinking 字段；C++ 内存模型只对同一内存位置上的冲突访问定义数据
         //    竞争，对同一对象不同成员的并发访问不构成竞争
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+        std::unique_lock lock(transfers_mutex_);
+#else
         std::shared_lock lock(transfers_mutex_);
+#endif
         auto it = transfers_.find(unlink_seqnum);
         if (it != transfers_.end()) {
             auto *cb = it->second;
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+            if (cb->video_queued) {
+                ++video_.unlinked;
+                discard_video_locked(cb, -ECONNRESET, cmd_seqnum);
+                video_wake_.notify_one();
+                return;
+            }
+            if (video_.target && cb->unlinking) {
+                responder->submit_ret_unlink(UsbIpResponse::UsbIpRetUnlink::create_ret_unlink(cmd_seqnum, 0));
+                return;
+            }
+#endif
             // transfer 仍在 tracker 中，在锁内标记 unlinking 并 cancel。
             // 回调执行时会看到 unlinking==true，走 RET_UNLINK 分支，并负责唤醒 sender。
             cb->unlinking = true;
@@ -566,7 +606,13 @@ int usbipdcpp::LibusbDeviceHandler::tweak_set_interface_cmd(const SetupPacket &s
     uint16_t interface = setup_packet.index;
 
     SPDLOG_DEBUG("set_interface: inf {} alt {}", interface, alternate);
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+    if (video_.target && interface == 1) reset_video_interface(true);
+#endif
     int err = libusb_set_interface_alt_setting(native_handle, interface, alternate);
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+    if (video_.target && interface == 1) reset_video_interface(false);
+#endif
     if (const auto report = device_handler_config.report_iso_diagnostic) {
         try {
             report(std::format("set_interface bus={} session={} interface={} alternate={} libusb={}",
@@ -772,6 +818,11 @@ enum libusb_transfer_status usbipdcpp::LibusbDeviceHandler::error2trxstat(int e)
 
 void LIBUSB_CALL usbipdcpp::LibusbDeviceHandler::transfer_callback(libusb_transfer *trx) {
     auto &callback_arg = *static_cast<libusb_callback_args *>(trx->user_data);
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+    if (callback_arg.video_submitted) callback_arg.handler->video_reaped(callback_arg, *trx);
+    if (callback_arg.handler->video_.target && trx->type == LIBUSB_TRANSFER_TYPE_CONTROL)
+        callback_arg.handler->video_control(*trx);
+#endif
     if (callback_arg.handler->device_handler_config.report_iso_diagnostic &&
         trx->type == LIBUSB_TRANSFER_TYPE_ISOCHRONOUS) {
         auto& diagnostics = callback_arg.handler->iso_diagnostics;

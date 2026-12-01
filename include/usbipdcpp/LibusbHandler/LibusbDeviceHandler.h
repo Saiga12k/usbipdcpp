@@ -4,6 +4,10 @@
 #include <chrono>
 #include <shared_mutex>
 #include <unordered_map>
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+#include <thread>
+#include <vector>
+#endif
 
 #include <asio.hpp>
 #include <libusb-1.0/libusb.h>
@@ -110,6 +114,11 @@ public:
         TransferHandle transfer; // 拥有 libusb_transfer* 的所有权
         bool unlinking = false; // unlink 正在取消中
         std::uint32_t unlink_cmd_seqnum = 0; // 对应的 CMD_UNLINK seqnum
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+        bool video_queued = false;
+        bool video_submitted = false;
+        std::chrono::steady_clock::time_point video_arrival{}, video_submit{};
+#endif
 
         void reset() {
             handler = nullptr;
@@ -118,6 +127,9 @@ public:
             transfer.reset();
             unlinking = false;
             unlink_cmd_seqnum = 0;
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+            video_queued = video_submitted = false;
+#endif
         }
     };
 
@@ -184,11 +196,44 @@ public:
     std::unordered_map<std::uint32_t, libusb_callback_args *> transfers_;
     std::atomic<std::size_t> pending_count_{0};
 
+#ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+    struct QueueTiming {
+        std::array<unsigned int, 256> milliseconds{};
+        unsigned int count = 0;
+        void note(std::chrono::steady_clock::duration elapsed);
+        unsigned int percentile(unsigned int percent) const;
+    };
+    struct VideoQueue {
+        bool target = false, paused = false;
+        unsigned int cap = 0, budget = 0, waiting_us = 0, active = 0, peak = 0, peak_wait = 0;
+        unsigned int requests = 0, accepted = 0, failed = 0, enomem = 0;
+        unsigned int returned = 0, completed = 0, cancelled = 0, packets = 0, packets_ok = 0;
+        unsigned int full = 0, expired = 0, unlinked = 0, flushed = 0, duplicate = 0;
+        std::uint64_t payload_bytes = 0;
+        std::int64_t max_wait_us = 0, max_refill_us = 0;
+        std::chrono::steady_clock::time_point last_arrival{}, last_reap{};
+        QueueTiming arrival, completion;
+        std::vector<libusb_callback_args*> waiting;
+    } video_;
+    std::condition_variable_any video_wake_;
+    std::thread video_worker_;
+    void start_video_queue();
+    void stop_video_queue();
+    void run_video_queue();
+    void accept_video(libusb_callback_args* cb, libusb_transfer*, const UsbIpCommand::UsbIpCmdSubmit&);
+    void submit_video_locked(libusb_callback_args* cb);
+    void discard_video_locked(libusb_callback_args* cb, int error, std::optional<std::uint32_t> unlink = {});
+    void video_reaped(libusb_callback_args&, const libusb_transfer&);
+    void video_control(const libusb_transfer&) noexcept;
+    void reset_video_interface(bool changing);
+    void log_video_locked(const char* phase) noexcept;
+#endif
+
     // Updated by the session receiver, except for the two callback counters.
     struct IsoDiagnostics {
         std::uint32_t session = 0;
-        std::uint64_t submitted = 0;
-        std::uint64_t failed = 0;
+        std::atomic<std::uint64_t> submitted{0};
+        std::atomic<std::uint64_t> failed{0};
         std::uint64_t cancel_requested = 0;
         std::uint64_t cancel_accepted = 0;
         std::atomic<std::uint64_t> callbacks{0};
