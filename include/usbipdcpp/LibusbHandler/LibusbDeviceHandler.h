@@ -5,6 +5,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #ifdef USBIPDCPP_KM6_ISO_URB_DIAGNOSTICS
+#include <condition_variable>
 #include <thread>
 #include <vector>
 #endif
