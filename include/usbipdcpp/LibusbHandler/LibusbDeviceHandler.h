@@ -4,6 +4,9 @@
 #include <chrono>
 #include <shared_mutex>
 #include <unordered_map>
+#include <condition_variable>
+#include <thread>
+#include <vector>
 
 #include <asio.hpp>
 #include <libusb-1.0/libusb.h>
@@ -110,6 +113,11 @@ public:
         TransferHandle transfer; // 拥有 libusb_transfer* 的所有权
         bool unlinking = false; // unlink 正在取消中
         std::uint32_t unlink_cmd_seqnum = 0; // 对应的 CMD_UNLINK seqnum
+        bool video_queued = false;
+        bool video_submitted = false;
+        bool video_stale = false;
+        unsigned int video_urb_slots = 0;
+        std::chrono::steady_clock::time_point video_deadline{};
 
         void reset() {
             handler = nullptr;
@@ -118,6 +126,8 @@ public:
             transfer.reset();
             unlinking = false;
             unlink_cmd_seqnum = 0;
+            video_queued = video_submitted = video_stale = false;
+            video_urb_slots = 0;
         }
     };
 
@@ -184,11 +194,45 @@ public:
     std::unordered_map<std::uint32_t, libusb_callback_args *> transfers_;
     std::atomic<std::size_t> pending_count_{0};
 
-    // Updated by the session receiver, except for the two callback counters.
+    static constexpr unsigned int video_in_flight_limit = 2;
+    // Stock libusb 1.0.30 usbfs uses MAX_ISO_PACKETS_PER_URB to split ISO transfers.
+    static constexpr int usbfs_iso_packets_per_urb = 128;
+    // The budget counts kernel URB slots for both in-flight and queued requests.
+    // Healthy KM6 trials measured about 223 ms maximum wait in stable modes.
+    static constexpr unsigned int video_request_budget = 18;
+    static constexpr auto video_wait_limit = std::chrono::milliseconds(279);
+    struct VideoQueue {
+        bool target = false;
+        bool changing_alt = false;
+        bool draining_old_alt = false;
+        unsigned int reserved_urbs = 0;
+        std::uint64_t enomem = 0;
+        std::uint64_t full = 0;
+        std::uint64_t expired = 0;
+        std::uint64_t oversized = 0;
+        int max_packets = 0;
+        std::chrono::microseconds max_wait{};
+        std::chrono::steady_clock::time_point next_report{};
+        std::vector<libusb_callback_args*> waiting;
+    } video_;
+    std::condition_variable_any video_wake_;
+    std::thread video_worker_;
+    void start_video_queue();
+    void stop_video_queue();
+    void run_video_queue();
+    void accept_video(libusb_callback_args* cb, int packets);
+    void submit_video_locked(libusb_callback_args* cb);
+    void discard_video_locked(libusb_callback_args* cb, int error, std::optional<std::uint32_t> unlink = {});
+    void video_reaped(unsigned int urb_slots);
+    void drain_old_video_locked();
+    void reset_video_interface(bool changing);
+    void report_video_queue(bool closing) noexcept;
+
+    // Queue submissions can also update submitted and failed from the queue worker.
     struct IsoDiagnostics {
         std::uint32_t session = 0;
-        std::uint64_t submitted = 0;
-        std::uint64_t failed = 0;
+        std::atomic<std::uint64_t> submitted{0};
+        std::atomic<std::uint64_t> failed{0};
         std::uint64_t cancel_requested = 0;
         std::uint64_t cancel_accepted = 0;
         std::atomic<std::uint64_t> callbacks{0};
