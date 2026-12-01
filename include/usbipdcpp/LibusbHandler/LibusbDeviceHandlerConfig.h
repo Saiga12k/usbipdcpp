@@ -34,6 +34,9 @@ struct LibusbDeviceHandlerConfig {
 
     /** Optional backend hook that returns and clears the current thread's last ISO submit errno, or zero. */
     int (*take_iso_submit_errno)() noexcept = nullptr;
+
+    /** Enable the fixed C920 queue on compatible Android builds using stock libusb 1.0.30 usbfs. */
+    bool enable_km6_c920_video_queue = false;
 };
 
 } // namespace usbipdcpp

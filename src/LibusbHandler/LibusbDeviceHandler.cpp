@@ -14,6 +14,8 @@
 
 using namespace usbipdcpp;
 
+#include "Km6VideoQueue.inc"
+
 namespace {
 // 回调中取设备 busid 用于日志：libusb 契约保证回调执行期间 trx->dev_handle
 // 必然有效（提交时 handle 持引用计数，直到 libusb_close 才释放，而 close
@@ -74,8 +76,8 @@ void LibusbDeviceHandler::log_iso_state(const char* event, const libusb_transfer
             event, handle_device.busid, iso_diagnostics.session,
             transfer ? transfer->endpoint : 0, sequence, libusb_error, submit_errno,
             transfer ? transfer->length : 0, transfer ? transfer->num_iso_packets : 0,
-            pending_count_.load(std::memory_order_relaxed), tracked_iso, iso_diagnostics.submitted,
-            iso_diagnostics.failed, iso_diagnostics.callbacks.load(std::memory_order_relaxed),
+            pending_count_.load(std::memory_order_relaxed), tracked_iso, iso_diagnostics.submitted.load(std::memory_order_relaxed),
+            iso_diagnostics.failed.load(std::memory_order_relaxed), iso_diagnostics.callbacks.load(std::memory_order_relaxed),
             iso_diagnostics.cancel_requested, iso_diagnostics.cancel_accepted,
             iso_diagnostics.cancelled.load(std::memory_order_relaxed)));
     } catch (...) {
@@ -131,7 +133,8 @@ void usbipdcpp::LibusbDeviceHandler::on_new_connection(TransferResponder &curren
     client_disconnection = false;
     if (device_handler_config.report_iso_diagnostic) {
         ++iso_diagnostics.session;
-        iso_diagnostics.submitted = iso_diagnostics.failed = 0;
+        iso_diagnostics.submitted = 0;
+        iso_diagnostics.failed = 0;
         iso_diagnostics.cancel_requested = iso_diagnostics.cancel_accepted = 0;
         iso_diagnostics.callbacks.store(0, std::memory_order_relaxed);
         iso_diagnostics.cancelled.store(0, std::memory_order_relaxed);
@@ -139,10 +142,12 @@ void usbipdcpp::LibusbDeviceHandler::on_new_connection(TransferResponder &curren
         iso_diagnostics.next_failure_log = {};
         log_iso_state("session_open");
     }
+    start_video_queue();
 }
 
 void usbipdcpp::LibusbDeviceHandler::on_disconnection(error_code &ec) {
     client_disconnection = true;
+    stop_video_queue();
     log_iso_state("session_draining");
     // 不检查 device_removed，因为 libusb 会在设备拔出时正确触发回调（LIBUSB_TRANSFER_NO_DEVICE）
 
@@ -185,6 +190,7 @@ void usbipdcpp::LibusbDeviceHandler::on_disconnection(error_code &ec) {
     }
 
     log_iso_state("session_closed");
+    report_video_queue(true);
     AbstDeviceHandler::on_disconnection(ec);
 }
 
@@ -426,6 +432,11 @@ void usbipdcpp::LibusbDeviceHandler::receive_urb(UsbIpCommand::UsbIpCmdSubmit cm
             return;
         }
 
+        if (video_.target && is_uvc_video_streaming(*interface) &&
+            trx->type == LIBUSB_TRANSFER_TYPE_ISOCHRONOUS && ep.is_in()) {
+            accept_video(callback_args, trx->num_iso_packets);
+            return;
+        }
         const bool diagnose_iso = device_handler_config.report_iso_diagnostic &&
                                   trx->type == LIBUSB_TRANSFER_TYPE_ISOCHRONOUS;
         const auto take_errno = diagnose_iso ? device_handler_config.take_iso_submit_errno : nullptr;
@@ -486,26 +497,26 @@ void usbipdcpp::LibusbDeviceHandler::handle_unlink_seqnum(std::uint32_t unlink_s
         return;
 
     {
-        // 在共享锁下写 cb->unlinking / cb->unlink_cmd_seqnum 是安全的（非数据竞争）：
-        // 1) 本函数只由 Session::receiver 单线程调用（同一 Session 只有一个收包
-        //    循环，receiver 退出后的 on_disconnection 也在这个线程，不会并发）
-        // 2) 唯一读这两个字段的地方——transfer_callback（libusb 事件线程）和
-        //    receive_urb 的 submit 失败路径——都持排他锁，与这里的写者互斥，
-        //    不存在"共享锁下读 unlinking"的路径
-        // 3) 能与本函数并发持共享锁的 on_disconnection 只读 cb->transfer（get()
-        //    只读）并调用 libusb_cancel_transfer（libusb 承诺线程安全），不触碰
-        //    unlinking 字段；C++ 内存模型只对同一内存位置上的冲突访问定义数据
-        //    竞争，对同一对象不同成员的并发访问不构成竞争
-        std::shared_lock lock(transfers_mutex_);
+        // Serialize the queued-to-submitted transition and UNLINK with completion.
+        std::unique_lock lock(transfers_mutex_);
         auto it = transfers_.find(unlink_seqnum);
         if (it != transfers_.end()) {
             auto *cb = it->second;
+            if (cb->video_queued) {
+                discard_video_locked(cb, -ECONNRESET, cmd_seqnum);
+                video_wake_.notify_one();
+                return;
+            }
+            if (cb->video_submitted && cb->unlinking) {
+                responder->submit_ret_unlink(UsbIpResponse::UsbIpRetUnlink::create_ret_unlink(cmd_seqnum, 0));
+                return;
+            }
             // transfer 仍在 tracker 中，在锁内标记 unlinking 并 cancel。
             // 回调执行时会看到 unlinking==true，走 RET_UNLINK 分支，并负责唤醒 sender。
             cb->unlinking = true;
             cb->unlink_cmd_seqnum = cmd_seqnum;
 
-            // 不在此处释放共享锁：libusb_cancel_transfer 仅设置标志位不调用回调，
+            // 不在此处释放锁：libusb_cancel_transfer 仅设置标志位不调用回调，
             // 在锁内调用可防止 transfer_callback 拿到排他锁后释放 cb，导致下面 cb 悬空。
             int err = cancel_tracked_transfer(static_cast<libusb_transfer *>(cb->transfer.get()));
             if (err == LIBUSB_ERROR_NOT_FOUND) [[unlikely]] {
@@ -566,7 +577,13 @@ int usbipdcpp::LibusbDeviceHandler::tweak_set_interface_cmd(const SetupPacket &s
     uint16_t interface = setup_packet.index;
 
     SPDLOG_DEBUG("set_interface: inf {} alt {}", interface, alternate);
+    const bool video_alt = video_.target && std::ranges::any_of(handle_device.interfaces,
+        [interface](const auto& candidate) {
+            return candidate.interface_number == interface && is_uvc_video_streaming(candidate);
+        });
+    if (video_alt) reset_video_interface(true);
     int err = libusb_set_interface_alt_setting(native_handle, interface, alternate);
+    if (video_alt) reset_video_interface(false);
     if (const auto report = device_handler_config.report_iso_diagnostic) {
         try {
             report(std::format("set_interface bus={} session={} interface={} alternate={} libusb={}",
@@ -772,6 +789,8 @@ enum libusb_transfer_status usbipdcpp::LibusbDeviceHandler::error2trxstat(int e)
 
 void LIBUSB_CALL usbipdcpp::LibusbDeviceHandler::transfer_callback(libusb_transfer *trx) {
     auto &callback_arg = *static_cast<libusb_callback_args *>(trx->user_data);
+    if (callback_arg.video_submitted)
+        callback_arg.handler->video_reaped(callback_arg.video_urb_slots);
     if (callback_arg.handler->device_handler_config.report_iso_diagnostic &&
         trx->type == LIBUSB_TRANSFER_TYPE_ISOCHRONOUS) {
         auto& diagnostics = callback_arg.handler->iso_diagnostics;
@@ -812,7 +831,7 @@ void LIBUSB_CALL usbipdcpp::LibusbDeviceHandler::transfer_callback(libusb_transf
             // SHORT_NOT_OK 未设置：调用者接受短包，SHORT_NOT_OK 报告 ERROR 是正常的；
             //   实际数据已收到，视为完成以正确转发 actual_length。
             // SHORT_NOT_OK 已设置：调用者明确要求完整长度，这是真正的传输错误。
-            if (!(trx->flags & LIBUSB_TRANSFER_SHORT_NOT_OK)) {
+            if (!callback_arg.video_submitted && !(trx->flags & LIBUSB_TRANSFER_SHORT_NOT_OK)) {
                 trx->status = LIBUSB_TRANSFER_COMPLETED;
             }
             else {
@@ -850,7 +869,13 @@ void LIBUSB_CALL usbipdcpp::LibusbDeviceHandler::transfer_callback(libusb_transf
         // to actual length of buffer"）
         size_t iso_actual_length = 0;
         for (int i = 0; i < trx->num_iso_packets; i++) {
-            iso_actual_length += trx->iso_packet_desc[i].actual_length;
+            auto& packet = trx->iso_packet_desc[i];
+            if (callback_arg.video_submitted && packet.actual_length > packet.length) {
+                packet.actual_length = 0;
+                packet.status = LIBUSB_TRANSFER_ERROR;
+                trx->status = LIBUSB_TRANSFER_ERROR;
+            }
+            iso_actual_length += packet.actual_length;
         }
         actual_length = static_cast<std::uint32_t>(iso_actual_length);
     }
@@ -878,6 +903,17 @@ void LIBUSB_CALL usbipdcpp::LibusbDeviceHandler::transfer_callback(libusb_transf
         // 约定：erase、检查 unlinking、入队响应必须在同一 unique_lock 内完成。
         // handle_unlink_seqnum 的 else 分支依赖「find 不到 ⇒ RET_SUBMIT 已入队」，
         // 若把入队挪出锁外，RET_SUBMIT 与 RET_UNLINK 的发送顺序将无法保证
+        if (callback_arg.video_stale) {
+            // The prior alternate setting may have completed in usbfs before
+            // cancellation reached it. Suppress its payload even on a late success.
+            trx->status = LIBUSB_TRANSFER_CANCELLED;
+            actual_length = 0;
+            error_count = trx->num_iso_packets;
+            for (int i = 0; i < trx->num_iso_packets; ++i) {
+                trx->iso_packet_desc[i].actual_length = 0;
+                trx->iso_packet_desc[i].status = LIBUSB_TRANSFER_CANCELLED;
+            }
+        }
         unlinking = callback_arg.unlinking;
         unlink_cmd_seqnum = callback_arg.unlink_cmd_seqnum;
         handler->transfers_.erase(callback_arg.seqnum);
